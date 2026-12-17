@@ -39,9 +39,9 @@ UC_X ?= 32
 UC_Y ?= 8
 UC_MINBLOCKS ?= 3
 SV_X ?= 32
-SV_Y ?= 16
-# @ 4 launch-bounds caps sm_90 at 32 regs/thread and spills to local memory
-SV_MINBLOCKS ?= 2
+SV_Y ?= 4
+# 512-thread blocks at @4 capped sm_90 at 32 regs and spilled; 128-thread blocks do not
+SV_MINBLOCKS ?= 4
 ifeq ($(CUDA_KERNELS),1)
 CUDA_ARMS := sv uc flux fuse grav bc
 else

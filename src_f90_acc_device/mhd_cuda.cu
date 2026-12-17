@@ -496,11 +496,11 @@ DEVINL void face_flux(const double* __restrict__ svc,
 #define SV_X 32
 #endif
 #ifndef SV_Y
-#define SV_Y 16
+#define SV_Y 4
 #endif
 #ifndef SV_MINBLOCKS
-/* @ 4 launch-bounds caps sm_90 at 32 regs/thread and spills to local memory */
-#define SV_MINBLOCKS 2
+/* 512-thread blocks at @4 capped sm_90 at 32 regs and spilled; 128-thread blocks do not */
+#define SV_MINBLOCKS 4
 #endif
 #ifndef FACES_PER_THREAD
 #define FACES_PER_THREAD 1
