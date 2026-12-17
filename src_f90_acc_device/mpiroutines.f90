@@ -94,6 +94,7 @@ subroutine MPIminfind
   implicit none
   integer :: err_len
   character(len=MPI_MAX_ERROR_STRING) :: err_string
+!$acc wait(1)
 !$acc host_data use_device(bufinpmin,bufoutmin)
        call MPI_ALLREDUCE( bufinpmin(1), bufoutmin(1), 1 &
      &                   , MPI_2DOUBLE_PRECISION   &
@@ -109,6 +110,7 @@ subroutine MPImaxfind
   implicit none
   integer :: err_len
   character(len=MPI_MAX_ERROR_STRING) :: err_string
+!$acc wait(1)
 !$acc host_data use_device(bufinpmax,bufoutmax)
        call MPI_ALLREDUCE( bufinpmax(1), bufoutmax(1), 1 &
      &                   , MPI_2DOUBLE_PRECISION   &
@@ -126,6 +128,7 @@ subroutine GetMPIsum(n,bufl,bufg)
   real(8),intent(in) :: bufl(n)
   real(8),intent(out):: bufg(n)
   if(ntiles(1)*ntiles(2)*ntiles(3) /= 1)then 
+!$acc wait(1)
 !$acc host_data use_device(bufl,bufg)
        call MPI_ALLREDUCE( bufl, bufg, n &
      &                   , MPI_DOUBLE_PRECISION   &

@@ -7,10 +7,11 @@
       implicit none
       integer::i,j,k
 
+!$acc wait(2)
 #ifdef USE_CUDA_UC
       call cuda_updateconsv()
 #else
-!$acc kernels
+!$acc kernels async(1)
 !$acc loop collapse(3) independent
       do k=ks,ke
       do j=js,je

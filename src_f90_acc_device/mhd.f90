@@ -102,7 +102,7 @@ module basicmod
 !$acc declare create(grvsrc1,grvsrc2,grvsrc3)
       end module fluxmod
 
-#if defined(USE_CUDA_SV) || defined(USE_CUDA_UC) || defined(USE_CUDA_FLUX)
+#if defined(USE_CUDA_SV) || defined(USE_CUDA_UC) || defined(USE_CUDA_FLUX) || defined(USE_CUDA_GRAV) || defined(USE_CUDA_BC)
       module cuda_kernels_f90
 ! Fortran glue for the CUDA C++ kernels in mhd_cuda.cu. Fetches device
 ! pointers for the module arrays (allocated by the OpenACC runtime via
@@ -120,7 +120,10 @@ module basicmod
       use basicmod, only: in, jn, kn, is, js, ks, ie, je, ke, dt &
            & , x1a, x2a, x3a &
            & , d, et, mv1, mv2, mv3, b1, b2, b3, bp, p &
-           & , v1, v2, v3, ei, Xcomp, DXcomp
+           & , v1, v2, v3, ei, Xcomp, DXcomp, cs, gp, gp1a, mgn
+#if defined(USE_CUDA_FUSE_EC) || defined(USE_CUDA_FUSE_PV)
+      use mpimod, only: bufinpmax, bufinpmin
+#endif
       use fluxmod, only: nhyd, ncomp, mflx, svc, nflux1, nflux2, nflux3 &
            & , chg, grvsrc1, grvsrc2, grvsrc3
       use eosmod, only: gam
@@ -130,14 +133,29 @@ module basicmod
       function statevevtor_cuda(d_ad, v1_ad, v2_ad, v3_ad, ei_ad, b1_ad &
            & , b2_ad, b3_ad, bp_ad, xc_ad, p_ad, svc_ad, gamc, gamc1 &
            & , in_, jn_, kn_ &
-           & , i1, i2, j1, j2, k1, k2, stream_ad) bind(C) result(rc)
+           & , i1, i2, j1, j2, k1, k2 &
+           & , is_, ie_, js_, je_, ks_, ke_, chmax_ad, stream_ad) bind(C) result(rc)
         implicit none
         integer(8), value :: d_ad, v1_ad, v2_ad, v3_ad, ei_ad, b1_ad, b2_ad
-        integer(8), value :: b3_ad, bp_ad, xc_ad, p_ad, svc_ad, stream_ad
+        integer(8), value :: b3_ad, bp_ad, xc_ad, p_ad, svc_ad, stream_ad, chmax_ad
         real(8), value :: gamc, gamc1
         integer(4), value :: in_, jn_, kn_, i1, i2, j1, j2, k1, k2
+        integer(4), value :: is_, ie_, js_, je_, ks_, ke_
         integer(4) :: rc
       end function statevevtor_cuda
+
+      function primvariable_cuda(d_ad, mv1_ad, mv2_ad, mv3_ad, et_ad, b1_ad &
+           & , b2_ad, b3_ad, dxc_ad, xc_ad, v1_ad, v2_ad, v3_ad, ei_ad, p_ad &
+           & , cs_ad, x1_ad, x2_ad, x3_ad, gamv, in_, jn_ &
+           & , is_, ie_, js_, je_, ks_, ke_, dtmin_ad, stream_ad) bind(C) result(rc)
+        implicit none
+        integer(8), value :: d_ad, mv1_ad, mv2_ad, mv3_ad, et_ad, b1_ad, b2_ad
+        integer(8), value :: b3_ad, dxc_ad, xc_ad, v1_ad, v2_ad, v3_ad, ei_ad
+        integer(8), value :: p_ad, cs_ad, x1_ad, x2_ad, x3_ad, dtmin_ad, stream_ad
+        real(8), value :: gamv
+        integer(4), value :: in_, jn_, is_, ie_, js_, je_, ks_, ke_
+        integer(4) :: rc
+      end function primvariable_cuda
 
       function flux1_cuda(svc_ad, nfx_ad, chg_ad, in_, jn_, kn_ &
            & , i1, i2, j1, j2, k1, k2, stream_ad) bind(C) result(rc)
@@ -176,6 +194,26 @@ module basicmod
         integer(4), value :: in_, jn_, kn_, i1, i2, j1, j2, k1, k2
         integer(4) :: rc
       end function updateconsv_cuda
+#ifdef USE_CUDA_BC
+      function boundary_cuda(d_ad, ei_ad, v1_ad, v2_ad, v3_ad, b1_ad, b2_ad, b3_ad, bp_ad, xc_ad &
+           & , in_, jn_, kn_, is_, ie_, js_, je_, ks_, ke_, mgn_ &
+           & , bxin, bxout, byin, byout, bzin, bzout, kper, kref, kout, stream_ad) bind(C) result(rc)
+        implicit none
+        integer(8), value :: d_ad, ei_ad, v1_ad, v2_ad, v3_ad, b1_ad, b2_ad, b3_ad, bp_ad, xc_ad, stream_ad
+        integer(4), value :: in_, jn_, kn_, is_, ie_, js_, je_, ks_, ke_, mgn_
+        integer(4), value :: bxin, bxout, byin, byout, bzin, bzout, kper, kref, kout
+        integer(4) :: rc
+      end function boundary_cuda
+#endif
+#ifdef USE_CUDA_GRAV
+      function gravforce_cuda(gp_ad, gp1a_ad, d_ad, x1a_ad, g1_ad, g2_ad, g3_ad &
+           & , in_, jn_, is_, ie_, js_, je_, ks_, ke_, stream_ad) bind(C) result(rc)
+        implicit none
+        integer(8), value :: gp_ad, gp1a_ad, d_ad, x1a_ad, g1_ad, g2_ad, g3_ad, stream_ad
+        integer(4), value :: in_, jn_, is_, ie_, js_, je_, ks_, ke_
+        integer(4) :: rc
+      end function gravforce_cuda
+#endif
       end interface
 
       contains
@@ -242,7 +280,7 @@ module basicmod
         if (nhyd /= 12 .or. ncomp /= 1) then
            error stop 'cuda_statevevtor: requires ncomp=1 (nhyd=12)'
         end if
-        sptr = int(acc_get_cuda_stream(acc_async_sync), 8)
+        sptr = int(acc_get_cuda_stream(1_acc_handle_kind), 8)
         call cuda_check(statevevtor_cuda( &
              adr(acc_deviceptr(d)), adr(acc_deviceptr(v1)), adr(acc_deviceptr(v2)) &
            , adr(acc_deviceptr(v3)), adr(acc_deviceptr(ei)), adr(acc_deviceptr(b1)) &
@@ -253,13 +291,65 @@ module basicmod
            , 1, in-1 &
            , 1, jn-1 &
            , 1, kn-1 &
+           , is, ie, js, je, ks, ke &
+#ifdef USE_CUDA_FUSE_EC
+           , adr(acc_deviceptr(bufinpmax)) &
+#else
+           , 0_8 &
+#endif
            , sptr), 'statevevtor')
       end subroutine cuda_statevevtor
+
+#ifdef USE_CUDA_BC
+      subroutine cuda_boundary(bxin, bxout, byin, byout, bzin, bzout, kper, kref, kout)
+        integer, intent(in) :: bxin, bxout, byin, byout, bzin, bzout, kper, kref, kout
+        integer(8) :: sptr
+        if (ncomp /= 1) error stop 'cuda_boundary: requires ncomp=1'
+        sptr = int(acc_get_cuda_stream(1_acc_handle_kind), 8)
+        call cuda_check(boundary_cuda( &
+             adr(acc_deviceptr(d)), adr(acc_deviceptr(ei)), adr(acc_deviceptr(v1)) &
+           , adr(acc_deviceptr(v2)), adr(acc_deviceptr(v3)), adr(acc_deviceptr(b1)) &
+           , adr(acc_deviceptr(b2)), adr(acc_deviceptr(b3)), adr(acc_deviceptr(bp)) &
+           , adr(acc_deviceptr(Xcomp)) &
+           , in, jn, kn, is, ie, js, je, ks, ke, mgn &
+           , bxin, bxout, byin, byout, bzin, bzout, kper, kref, kout, sptr), 'boundary')
+      end subroutine cuda_boundary
+#endif
+
+#ifdef USE_CUDA_GRAV
+      subroutine cuda_gravforce()
+        integer(8) :: sptr
+        sptr = int(acc_get_cuda_stream(1_acc_handle_kind), 8)
+        call cuda_check(gravforce_cuda( &
+             adr(acc_deviceptr(gp)), adr(acc_deviceptr(gp1a)), adr(acc_deviceptr(d)) &
+           , adr(acc_deviceptr(x1a)), adr(acc_deviceptr(grvsrc1)) &
+           , adr(acc_deviceptr(grvsrc2)), adr(acc_deviceptr(grvsrc3)) &
+           , in, jn, is, ie, js, je, ks, ke, sptr), 'gravforce')
+      end subroutine cuda_gravforce
+#endif
+
+#ifdef USE_CUDA_FUSE_PV
+      subroutine cuda_primvariable()
+        integer(8) :: sptr
+        if (ncomp /= 1) error stop 'cuda_primvariable: requires ncomp=1'
+        sptr = int(acc_get_cuda_stream(1_acc_handle_kind), 8)
+        call cuda_check(primvariable_cuda( &
+             adr(acc_deviceptr(d)), adr(acc_deviceptr(mv1)), adr(acc_deviceptr(mv2)) &
+           , adr(acc_deviceptr(mv3)), adr(acc_deviceptr(et)), adr(acc_deviceptr(b1)) &
+           , adr(acc_deviceptr(b2)), adr(acc_deviceptr(b3)) &
+           , adr(acc_deviceptr(DXcomp)), adr(acc_deviceptr(Xcomp)) &
+           , adr(acc_deviceptr(v1)), adr(acc_deviceptr(v2)), adr(acc_deviceptr(v3)) &
+           , adr(acc_deviceptr(ei)), adr(acc_deviceptr(p)), adr(acc_deviceptr(cs)) &
+           , adr(acc_deviceptr(x1a)), adr(acc_deviceptr(x2a)), adr(acc_deviceptr(x3a)) &
+           , gam, in, jn, is, ie, js, je, ks, ke &
+           , adr(acc_deviceptr(bufinpmin)), sptr), 'primvariable')
+      end subroutine cuda_primvariable
+#endif
 
       subroutine cuda_flux1()
         integer(8) :: sptr
         if (mflx /= 10) error stop 'cuda_flux1: requires ncomp=1'
-        sptr = int(acc_get_cuda_stream(acc_async_sync), 8)
+        sptr = int(acc_get_cuda_stream(1_acc_handle_kind), 8)
         call cuda_check(flux1_cuda( &
              adr(acc_deviceptr(svc)), adr(acc_deviceptr(nflux1)), adr(acc_deviceptr(chg)) &
            , in, jn, kn &
@@ -272,7 +362,7 @@ module basicmod
       subroutine cuda_flux2()
         integer(8) :: sptr
         if (mflx /= 10) error stop 'cuda_flux2: requires ncomp=1'
-        sptr = int(acc_get_cuda_stream(acc_async_sync), 8)
+        sptr = int(acc_get_cuda_stream(1_acc_handle_kind), 8)
         call cuda_check(flux2_cuda( &
              adr(acc_deviceptr(svc)), adr(acc_deviceptr(nflux2)), adr(acc_deviceptr(chg)) &
            , in, jn, kn &
@@ -285,7 +375,7 @@ module basicmod
       subroutine cuda_flux3()
         integer(8) :: sptr
         if (mflx /= 10) error stop 'cuda_flux3: requires ncomp=1'
-        sptr = int(acc_get_cuda_stream(acc_async_sync), 8)
+        sptr = int(acc_get_cuda_stream(1_acc_handle_kind), 8)
         call cuda_check(flux3_cuda( &
              adr(acc_deviceptr(svc)), adr(acc_deviceptr(nflux3)), adr(acc_deviceptr(chg)) &
            , in, jn, kn &
@@ -298,7 +388,7 @@ module basicmod
       subroutine cuda_updateconsv()
         integer(8) :: sptr
         if (ncomp /= 1) error stop 'cuda_updateconsv: requires ncomp=1'
-        sptr = int(acc_get_cuda_stream(acc_async_sync), 8)
+        sptr = int(acc_get_cuda_stream(1_acc_handle_kind), 8)
         call cuda_check(updateconsv_cuda( &
              adr(acc_deviceptr(nflux1)), adr(acc_deviceptr(nflux2)) &
            , adr(acc_deviceptr(nflux3)) &
@@ -325,7 +415,7 @@ module basicmod
       implicit none
       integer::i,j,k
       
-!$acc kernels      
+!$acc kernels async(1)
 !$acc loop collapse(3) independent 
       do k=ks,ke
       do j=js,je
@@ -354,9 +444,16 @@ module basicmod
       subroutine PrimVariable
       use basicmod
       use eosmod  
+#ifdef USE_CUDA_FUSE_PV
+      use cuda_kernels_f90
+#endif
       implicit none
       integer::i,j,k,n
-!$acc kernels      
+#ifdef USE_CUDA_FUSE_PV
+      call cuda_primvariable()
+      return
+#endif
+!$acc kernels async(1)
 !$acc loop collapse(3) independent private(n)
       do k=ks,ke
       do j=js,je
@@ -406,7 +503,11 @@ subroutine TimestepControl
   real(8)::ctot
   integer::i,j,k
 
-!$acc kernels
+#ifdef USE_CUDA_FUSE_PV
+  logical,save :: first = .true.
+  if (first) then
+#endif
+!$acc kernels async(1)
   dtmin=1.0d90
 !$acc loop collapse(3) reduction(min:dtmin)  
   do k=ks,ke
@@ -428,12 +529,34 @@ subroutine TimestepControl
   bufinpmin(1) = dtmin
   bufinpmin(2) = dble(myid_w)
 !$acc end kernels
+#ifdef USE_CUDA_FUSE_PV
+  first = .false.
+  endif
+#endif
+#ifdef USE_CUDA_FUSE_PV
+  if (ntiles(1)*ntiles(2)*ntiles(3) == 1) then
+! One rank: the local minimum is global, so no reduction and no host round trip
+! until UpdateConsv needs dt as a launch argument.
+!$acc kernels async(1)
+     dtmin = bufinpmin(1)
+     bufinpmin(1) = 1.0d90
+     dt = 0.05d0 * dtmin
+!$acc end kernels
+!$acc wait(1) async(2)
+!$acc update host (dt) async(2)
+     return
+  endif
+#endif
   call MPIminfind
-!$acc kernels
+!$acc kernels async(1)
+#ifdef USE_CUDA_FUSE_PV
+  bufinpmin(1) = 1.0d90
+#endif
   dtmin =     bufoutmin(1)
   theid = int(bufoutmin(2))
   dt = 0.05d0 * dtmin
 !$acc end kernels
+!$acc wait(1)
 !$acc update host (dt)
   
   return
@@ -452,7 +575,7 @@ end subroutine TimestepControl
 #ifdef USE_CUDA_SV
       call cuda_statevevtor()
 #else
-!$acc kernels
+!$acc kernels async(1)
 !$acc loop collapse(3) independent
       do k=1,kn-1
       do j=1,jn-1
@@ -558,7 +681,7 @@ end subroutine TimestepControl
 #ifdef USE_CUDA_FLUX
       call cuda_flux1()
 #else
-!$acc kernels
+!$acc kernels async(1)
 !$acc loop collapse(3) independent private(i, Pleftc1, Pleftc2, Plefte,Prigtc1, Prigtc2, Prigte,dsv,dsvp,dsvm,etot,ptl,css,cts,leftco,rigtco,nflux)
       do k=ks,ke
       do j=js,je
@@ -759,7 +882,7 @@ end subroutine TimestepControl
 #ifdef USE_CUDA_FLUX
       call cuda_flux2()
 #else
-!$acc kernels
+!$acc kernels async(1)
 !$acc loop collapse(3) independent private(j, Pleftc1, Pleftc2, Plefte,Prigtc1, Prigtc2, Prigte,dsv,dsvp,dsvm,etot,ptl,css,cts,leftco,rigtco,nflux)
       do k=ks,ke
       do i=is,ie
@@ -951,7 +1074,7 @@ end subroutine TimestepControl
 #ifdef USE_CUDA_FLUX
       call cuda_flux3()
 #else
-!$acc kernels
+!$acc kernels async(1)
 !$acc loop collapse(2) independent private(k, Pleftc1, Pleftc2, Plefte,Prigtc1, Prigtc2, Prigte,dsv,dsvp,dsvm,etot,ptl,css,cts,leftco,rigtco,nflux)
       do j=js,je
       do i=is,ie
@@ -1706,6 +1829,9 @@ subroutine EvaulateCh
   use basicmod
   use fluxmod
   use mpimod
+#ifdef USE_CUDA_FUSE_EC
+  use cuda_kernels_f90
+#endif
   implicit none
   integer :: i,j,k,n
   real(8),parameter:: drate=0.1d0 ! 
@@ -1716,7 +1842,30 @@ subroutine EvaulateCh
   real(8),parameter:: huge=1.0d90
   integer::theid
 
-!$acc kernels
+#ifdef USE_CUDA_FUSE_EC
+  logical,save :: first = .true.
+! StateVevtor's CUDA kernel already left the interior max in bufinpmax(1)
+  if (first) then
+!$acc kernels async(1)
+     bufinpmax(2) = dble(myid_w)
+!$acc end kernels
+     first = .false.
+  endif
+  if (ntiles(1)*ntiles(2)*ntiles(3) == 1) then
+!$acc kernels async(1)
+     chd = bufinpmax(1)
+     chg = chd
+!$acc end kernels
+     return
+  endif
+  call MPImaxfind
+!$acc kernels async(1)
+  chd = bufoutmax(1)
+  chg      =      chd
+!$acc end kernels
+  return
+#endif
+!$acc kernels async(1)
   chd = 0.0d0
   ch1l = 0.0d0; ch2l = 0.0d0; ch3l = 0.0d0
   dhd = huge
@@ -1754,7 +1903,7 @@ subroutine EvaulateCh
   bufinpmax(2) = dble(myid_w)
 !$acc end kernels
   call MPImaxfind
-!$acc kernels
+!$acc kernels async(1)
   chd = bufoutmax(1)
   theid = int(bufoutmax(2)) 
   chg      =      chd
@@ -1773,7 +1922,7 @@ end subroutine  EvaulateCh
       real(8):: dhl,dh1l,dh2l,dh3l
       real(8),parameter:: huge=1.0d90 
 
-!$acc kernels  
+!$acc kernels async(1)
       dh1l=huge
       dh2l=huge
       dh3l=huge

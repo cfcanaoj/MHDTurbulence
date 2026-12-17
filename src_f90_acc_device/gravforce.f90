@@ -1,10 +1,18 @@
       subroutine GravForce
       use basicmod
       use fluxmod
+#ifdef USE_CUDA_GRAV
+      use cuda_kernels_f90
+#endif
       implicit none
       integer :: i,j,k,n
 
-!$acc kernels
+#ifdef USE_CUDA_GRAV
+      call cuda_gravforce()
+      return
+#endif
+
+!$acc kernels async(1)
 !$acc loop collapse(3) independent
       do k=ks,ke
       do j=js,je
@@ -22,7 +30,7 @@
       enddo
 !$acc end kernels
       
-!$acc kernels
+!$acc kernels async(1)
 !$acc loop collapse(3) independent
       do k=ks,ke
       do i=is,ie
@@ -33,7 +41,7 @@
       enddo
 !$acc end kernels
       
-!$acc kernels
+!$acc kernels async(1)
 !$acc loop collapse(3) independent
       do j=js,je
       do i=is,ie
