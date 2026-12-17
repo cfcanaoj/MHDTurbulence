@@ -5,6 +5,10 @@ module boundarymod
        & , boundary_zin, boundary_zout &
        & , nomp
   use basicmod
+#ifdef USE_CUDA_BC
+  use cuda_kernels_f90, only: cuda_boundary
+  use config, only: ntiles
+#endif
   implicit none
   private
 
@@ -38,9 +42,18 @@ contains
     real(8),dimension(in,mgn,kn,nbc):: varrecvYstt,varrecvYend
     real(8),dimension(in,jn,mgn,nbc):: varrecvZstt,varrecvZend
 
+#ifdef USE_CUDA_BC
+    if (ntiles(1)*ntiles(2)*ntiles(3) == 1) then
+! Single rank: fill the ghost layers straight from the interior, no staging buffers.
+       call cuda_boundary(boundary_xin, boundary_xout, boundary_yin, boundary_yout &
+            , boundary_zin, boundary_zout, periodicb, reflection, outflow)
+       return
+    endif
+#endif
+
 !$acc data create(varsendXstt,varsendXend,varsendYstt,varsendYend,varsendZstt,varsendZend,varrecvXstt,varrecvXend,varrecvYstt,varrecvYend,varrecvZstt,varrecvZend)
   
-!$acc kernels
+!$acc kernels async(1)
 !$acc loop collapse(3) independent
   do k=1,kn-1
   do j=1,jn-1
@@ -133,7 +146,7 @@ contains
   call YbcSendRecv(varsendYstt,varsendYend,varrecvYstt,varrecvYend)
   call ZbcSendRecv(varsendZstt,varsendZend,varrecvZstt,varrecvZend)
   
-!$acc kernels
+!$acc kernels async(1)
 !$acc loop collapse(3) independent
   do k=1,kn-1
   do j=1,jn-1
@@ -222,6 +235,7 @@ contains
   enddo
   enddo
 !$acc end kernels  
+!$acc wait(1)
 !$acc end data
   
   return
@@ -235,7 +249,7 @@ subroutine XbcSendRecv(varsendXstt,varsendXend,varrecvXstt,varrecvXend)
   integer::i,j,k,n
   
   single: if(ntiles(1) == 1) then
-!$acc kernels
+!$acc kernels async(1)
 !$acc loop collapse(3) independent private(n)
   do k=1,kn-1
   do j=1,jn-1
@@ -280,6 +294,7 @@ subroutine XbcSendRecv(varsendXstt,varsendXend,varrecvXstt,varrecvXend)
   else ! single
 
   n1mdir: if (n1m /= MPI_PROC_NULL) then
+!$acc wait(1)
 !$acc host_data use_device(varsendXstt,varrecvXstt)
      nreq = nreq + 1         
      call MPI_IRECV(varrecvXstt,mgn*jn*kn*nbc &
@@ -293,7 +308,7 @@ subroutine XbcSendRecv(varsendXstt,varsendXend,varrecvXstt,varrecvXend)
 !$acc end host_data
   else !n1dir
 
-!$acc kernels
+!$acc kernels async(1)
 !$acc loop collapse(3) independent private(n)
   do k=1,kn-1
   do j=1,jn-1
@@ -317,6 +332,7 @@ subroutine XbcSendRecv(varsendXstt,varsendXend,varrecvXstt,varrecvXend)
   endif n1mdir
   
   n1pdir: if (n1p /= MPI_PROC_NULL) then
+!$acc wait(1)
 !$acc host_data use_device(varsendXend,varrecvXend)
      nreq = nreq + 1
      call MPI_IRECV(varrecvXend,mgn*jn*kn*nbc &
@@ -331,7 +347,7 @@ subroutine XbcSendRecv(varsendXstt,varsendXend,varrecvXstt,varrecvXend)
      
   else ! n1pdir
      
-!$acc kernels
+!$acc kernels async(1)
 !$acc loop collapse(3) independent private(n)
   do k=1,kn-1
   do j=1,jn-1
@@ -368,7 +384,7 @@ subroutine YbcSendRecv(varsendYstt,varsendYend,varrecvYstt,varrecvYend)
   integer::i,j,k,n
 
   single: if(ntiles(2) == 1) then
-!$acc kernels
+!$acc kernels async(1)
 !$acc loop collapse(3) independent private(n)
   do k=1,kn-1
   do j=1,mgn
@@ -413,6 +429,7 @@ subroutine YbcSendRecv(varsendYstt,varsendYend,varrecvYstt,varrecvYend)
   else ! single
 
      n2mdir: if (n2m /= MPI_PROC_NULL) then
+!$acc wait(1)
 !$acc host_data use_device(varsendYstt,varrecvYstt)
         nreq = nreq + 1         
         call MPI_IRECV(varrecvYstt,mgn*in*kn*nbc &
@@ -425,7 +442,7 @@ subroutine YbcSendRecv(varsendYstt,varsendYend,varrecvYstt,varrecvYend)
     & , n2m, 2200, comm3d, req(nreq), ierr)
 !$acc end host_data
      else
-!$acc kernels
+!$acc kernels async(1)
 !$acc loop collapse(3) independent private(n)
         do k=1,kn-1
         do j=1,mgn
@@ -449,6 +466,7 @@ subroutine YbcSendRecv(varsendYstt,varsendYend,varrecvYstt,varrecvYend)
      endif n2mdir
      
      n2pdir: if (n2p /= MPI_PROC_NULL) then
+!$acc wait(1)
 !$acc host_data use_device(varsendYend,varrecvYend)
         nreq = nreq + 1
         call MPI_IRECV(varrecvYend,mgn*in*kn*nbc &
@@ -461,7 +479,7 @@ subroutine YbcSendRecv(varsendYstt,varsendYend,varrecvYstt,varrecvYend)
     & , n2p, 2100, comm3d, req(nreq), ierr)
 !$acc end host_data
      else ! n2pdir
-!$acc kernels
+!$acc kernels async(1)
 !$acc loop collapse(3) independent private(n)
         do k=1,kn-1
         do i=1,in-1
@@ -500,7 +518,7 @@ subroutine ZbcSendRecv(varsendZstt,varsendZend,varrecvZstt,varrecvZend)
   integer::i,j,k,n
   
   single: if(ntiles(3) == 1) then
-!$acc kernels
+!$acc kernels async(1)
 !$acc loop collapse(3) independent private(n)
   do k=1,mgn
   do j=1,jn-1
@@ -545,6 +563,7 @@ subroutine ZbcSendRecv(varsendZstt,varsendZend,varrecvZstt,varrecvZend)
   else ! single
 
      n3mdir: if (n3m /= MPI_PROC_NULL) then
+!$acc wait(1)
 !$acc host_data use_device(varsendZstt,varrecvZstt)
         nreq = nreq + 1         
         call MPI_IRECV(varrecvZstt,mgn*in*jn*nbc &
@@ -558,7 +577,7 @@ subroutine ZbcSendRecv(varsendZstt,varsendZend,varrecvZstt,varrecvZend)
 !$acc end host_data
      else
         
-!$acc kernels
+!$acc kernels async(1)
 !$acc loop collapse(3) independent private(n)
         do k=1,mgn
         do j=1,jn-1
@@ -583,6 +602,7 @@ subroutine ZbcSendRecv(varsendZstt,varsendZend,varrecvZstt,varrecvZend)
      endif n3mdir
      
      n3pdir: if (n3p /= MPI_PROC_NULL) then
+!$acc wait(1)
 !$acc host_data use_device(varsendZend,varrecvZend)
         nreq = nreq + 1
         call MPI_IRECV(varrecvZend,mgn*in*jn*nbc &
@@ -595,7 +615,7 @@ subroutine ZbcSendRecv(varsendZstt,varsendZend,varrecvZstt,varrecvZend)
     & , n3p, 3100, comm3d, req(nreq), ierr)
 !$acc end host_data
      else
-        !$acc kernels
+        !$acc kernels async(1)
 !$acc loop collapse(3) independent private(n)
         do j=1,jn-1
         do i=1,in-1

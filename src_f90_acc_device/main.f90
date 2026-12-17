@@ -32,7 +32,10 @@ program main
   time_begin = omp_get_wtime()
   mloop: do nhy=1,nhymax
      call TimestepControl
-     if(mod(nhy,nhydis) .eq. 0  .and. .not. benchmarkmode .and. myid_w == 0) print *,nhy,time,dt
+     if(mod(nhy,nhydis) .eq. 0  .and. .not. benchmarkmode .and. myid_w == 0) then
+!$acc wait(2)
+        print *,nhy,time,dt
+     endif
      call BoundaryCondition
      call StateVevtor
      call GravForce
@@ -44,11 +47,17 @@ program main
      call DampPsi
      call PrimVariable
      time=time+dt
-     if(.not. benchmarkmode ) call RealTimeAnalysis
-     if(.not. benchmarkmode ) call Output(usualoutput)
+     if(.not. benchmarkmode ) then
+!$acc wait
+        call RealTimeAnalysis
+     endif
+     if(.not. benchmarkmode ) then
+        call Output(usualoutput)
+     endif
      if(time > timemax) exit mloop
   enddo mloop
 
+!$acc wait
   time_end = omp_get_wtime()
       
   if(myid_w == 0) print *, "total step, final dt, final time:", nhy,dt,time

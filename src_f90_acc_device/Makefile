@@ -37,13 +37,13 @@ FLUX_MINBLOCKS ?= 4
 FACES_PER_THREAD ?= 1
 UC_X ?= 32
 UC_Y ?= 8
-UC_MINBLOCKS ?= 5
+UC_MINBLOCKS ?= 3
 SV_X ?= 32
-SV_Y ?= 16
-# @ 4 launch-bounds caps sm_90 at 32 regs/thread and spills to local memory
-SV_MINBLOCKS ?= 2
+SV_Y ?= 4
+# 512-thread blocks at @4 capped sm_90 at 32 regs and spilled; 128-thread blocks do not
+SV_MINBLOCKS ?= 4
 ifeq ($(CUDA_KERNELS),1)
-CUDA_ARMS := sv uc flux
+CUDA_ARMS := sv uc flux fuse grav bc
 else
 CUDA_ARMS := $(CUDA_KERNELS)
 endif
@@ -56,6 +56,15 @@ CPPDEFS += -DUSE_CUDA_UC
 endif
 ifneq ($(filter flux,$(CUDA_ARMS)),)
 CPPDEFS += -DUSE_CUDA_FLUX
+endif
+ifneq ($(filter fuse,$(CUDA_ARMS)),)
+CPPDEFS += -DUSE_CUDA_FUSE_EC -DUSE_CUDA_FUSE_PV
+endif
+ifneq ($(filter bc,$(CUDA_ARMS)),)
+CPPDEFS += -DUSE_CUDA_BC
+endif
+ifneq ($(filter grav,$(CUDA_ARMS)),)
+CPPDEFS += -DUSE_CUDA_GRAV
 endif
 ifneq ($(strip $(CPPDEFS)),)
 CPPDEFS += -DUSE_CUDA_DATA_MAP
@@ -99,7 +108,7 @@ updateconsv.o: updateconsv.f90 mhd.o mpiroutines.o config.o
 # re-triggered the unsound-LDG.128 misalignment fault (same class as
 # the odd-in pad workaround) at the first GravForce region.
 gravforce.o: gravforce.f90 mhd.o mpiroutines.o config.o
-	${fc} ${fopt} ${foptopenacc} -c $<
+	${fc} ${fopt} ${foptopenacc} -Mpreprocess ${CPPDEFS} -c $<
 mhd_cuda.o: mhd_cuda.cu
 	nvcc -O3 -lineinfo -gencode arch=$(subst sm_,compute_,$(CUDA_SM)),code=$(CUDA_SM) \
 		-DFLUX_BLOCK=$(FLUX_BLOCK) -DFLUX_MINBLOCKS=$(FLUX_MINBLOCKS) \
@@ -107,6 +116,7 @@ mhd_cuda.o: mhd_cuda.cu
 		-DUC_X=$(UC_X) -DUC_Y=$(UC_Y) -DUC_MINBLOCKS=$(UC_MINBLOCKS) \
 		-DSV_X=$(SV_X) -DSV_Y=$(SV_Y) -DSV_MINBLOCKS=$(SV_MINBLOCKS) -c $< -o $@
 boundary.o: boundary.f90 mhd.o mpiroutines.o config.o
+	${fc} ${fopt} ${foptopenacc} -Mpreprocess ${CPPDEFS} -c $<
 output.o: output.f90 boundary.o mhd.o mpiroutines.o
 main.o: main.f90 output.o boundary.o mhd.o mpiroutines.o updateconsv.o
 	${fc} ${fopt} ${foptopenacc} -Mpreprocess ${CPPDEFS} -c $<

@@ -29,6 +29,24 @@
 
 #define DEVINL __device__ __forceinline__
 
+
+DEVINL void atomic_max_pos(double* addr, double v) {
+  atomicMax((unsigned long long*)addr, (unsigned long long)__double_as_longlong(v));
+}
+DEVINL void atomic_min_pos(double* addr, double v) {
+  atomicMin((unsigned long long*)addr, (unsigned long long)__double_as_longlong(v));
+}
+DEVINL double warp_max(double v) {
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v = fmax(v, __shfl_xor_sync(0xffffffffu, v, o));
+  return v;
+}
+DEVINL double warp_min(double v) {
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v = fmin(v, __shfl_xor_sync(0xffffffffu, v, o));
+  return v;
+}
+
 // ======================================================================
 // StateVevtor: primitive -> state-vector conversion.
 // Fortran loops i,j,k = 1..n-1 (includes the inner ghost ring).
@@ -41,7 +59,8 @@ __global__ void __launch_bounds__(SV_X * SV_Y, SV_MINBLOCKS) statevevtor_cuda_ke
     const double* __restrict__ bp_, const double* __restrict__ xcomp_,
     double* __restrict__ p_, double* __restrict__ svc_,
     double gamc, double gamc1, int in_, int jn_, int kn_,
-    int i1, int i2, int j1, int j2, int k1, int k2) {
+    int i1, int i2, int j1, int j2, int k1, int k2,
+    int is_, int ie_, int js_, int je_, int ks_, int ke_, double* __restrict__ chmax) {
   // 3D grid: x = i (32/block), y = j (8/block), z = k.
   // gamc = gam*(gam-1) arrives precomputed so the product folds once,
   // and the two /rho divisions share one hoisted reciprocal (one FP64
@@ -55,6 +74,7 @@ __global__ void __launch_bounds__(SV_X * SV_Y, SV_MINBLOCKS) statevevtor_cuda_ke
   const int k = blockIdx.z;
   const int tx = threadIdx.x, ty = threadIdx.y;
   const bool cellvalid = (i <= i2 - i1 && j <= j2 - j1);
+  double chl = 0.0;  // fused EvaulateCh: max over interior cells of |v|+fast speed
   // Direct per-thread 96-B rows split every warp store request across 2x its
   // sectors (51.8% of 32 B used vs 91.3% for the acc kernel); staging each
   // warp's row here and re-emitting it as six warp-contiguous 512-B stores
@@ -87,6 +107,18 @@ __global__ void __launch_bounds__(SV_X * SV_Y, SV_MINBLOCKS) statevevtor_cuda_ke
     s[4] = make_double2(b2v, b3v);
     s[5] = make_double2(bpv, xv);
     p_[ci] = gamc1 * eiv;
+    if (chmax != nullptr) {
+      const int iF = i1 + i, jF = j1 + j, kF = k1 + k;
+      if (iF >= is_ && iF <= ie_ && jF >= js_ && jF <= je_ && kF >= ks_ && kF <= ke_) {
+        const double csv = sqrt(gamc * eiv * inv);
+        const double css = csv * csv;
+        const double cts = css + (b1v * b1v + b2v * b2v + b3v * b3v) * inv;
+        const double c1 = sqrt((cts + sqrt(cts * cts - 4.0 * css * b1v * b1v * inv)) / 2.0);
+        const double c2 = sqrt((cts + sqrt(cts * cts - 4.0 * css * b2v * b2v * inv)) / 2.0);
+        const double c3 = sqrt((cts + sqrt(cts * cts - 4.0 * css * b3v * b3v * inv)) / 2.0);
+        chl = fmax(fmax(fabs(v1v) + c1, fabs(v2v) + c2), fabs(v3v) + c3);
+      }
+    }
   }
   __syncthreads();
   // Re-emit this warp's j-row: slot m = r*SV_X+tx is byte 16*m of the row's
@@ -105,22 +137,39 @@ __global__ void __launch_bounds__(SV_X * SV_Y, SV_MINBLOCKS) statevevtor_cuda_ke
       }
     }
   }
+  if (chmax != nullptr) {
+    // One warp per block row (SV_X == 32): shuffle max, then one atomic per block.
+    // Reuse the staging buffer as scratch (all emit reads finish at the barrier).
+    double* wred = (double*)&sv_stage[0][0][0];
+    const double w = warp_max(chl);
+    __syncthreads();
+    if (tx == 0) wred[ty] = w;
+    __syncthreads();
+    if (tx == 0 && ty == 0) {
+      double m = wred[0];
+      for (int q = 1; q < SV_Y; ++q) m = fmax(m, wred[q]);
+      if (m > 0.0) atomic_max_pos(chmax, m);
+    }
+  }
 }
 
 extern "C" int statevevtor_cuda(const uintptr_t d_, const uintptr_t v1_, const uintptr_t v2_,
     const uintptr_t v3_, const uintptr_t ei_, const uintptr_t b1_, const uintptr_t b2_,
     const uintptr_t b3_, const uintptr_t bp_, const uintptr_t xcomp_, uintptr_t p_,
     uintptr_t svc_, double gamc, double gamc1, int in_, int jn_, int kn_,
-    int i1, int i2, int j1, int j2, int k1, int k2, uintptr_t stream) {
+    int i1, int i2, int j1, int j2, int k1, int k2,
+    int is_, int ie_, int js_, int je_, int ks_, int ke_, uintptr_t chmax, uintptr_t stream) {
   dim3 block(SV_X, SV_Y, 1);
   dim3 grid((i2 - i1 + 1 + SV_X - 1) / SV_X, (j2 - j1 + 1 + SV_Y - 1) / SV_Y, k2 - k1 + 1);
   cudaStream_t s = (cudaStream_t)stream;
+  if (chmax != 0) cudaMemsetAsync((void*)chmax, 0, sizeof(double), s);
   statevevtor_cuda_kernel<<<grid, block, 0, s>>>(
       (const double*)d_, (const double*)v1_, (const double*)v2_,
       (const double*)v3_, (const double*)ei_, (const double*)b1_,
       (const double*)b2_, (const double*)b3_, (const double*)bp_,
       (const double*)xcomp_, (double*)p_, (double*)svc_,
-      gamc, gamc1, in_, jn_, kn_, i1, i2, j1, j2, k1, k2);
+      gamc, gamc1, in_, jn_, kn_, i1, i2, j1, j2, k1, k2,
+      is_, ie_, js_, je_, ks_, ke_, (double*)chmax);
   return (int)cudaGetLastError();
 }
 
@@ -129,10 +178,10 @@ extern "C" int statevevtor_cuda(const uintptr_t d_, const uintptr_t v1_, const u
 // ======================================================================
 
 DEVINL double vl_limiter(double dvp, double dvm) {
-  // vanLeer: 2*dvp*dvm/(dvp+dvm) for dvp*dvm > 0, else 0. Factor order
-  // mirrors the Fortran expression's left-to-right evaluation.
+  // vanLeer: 2*dvp*dvm/(dvp+dvm) for dvp*dvm > 0, else 0. A reciprocal
+  // multiply replaces the slow FP64 divide sequence (24 per face).
   double pr = dvp * dvm;
-  return (pr > 0.0) ? ((2.0 * dvp) * dvm) / (dvp + dvm) : 0.0;
+  return (pr > 0.0) ? ((2.0 * dvp) * dvm) * __drcp_rn(dvp + dvm) : 0.0;
 }
 
 // Rotated component indices per direction (0-based svc fields).
@@ -379,11 +428,13 @@ DEVINL void face_flux(const double* __restrict__ svc,
   const double fscr = ror * PR[11] * vxr;
 
   const double cssl = PL[6] * PL[6];
-  const double ctsl = cssl + (bnl * bnl + bt1l * bt1l + bt2l * bt2l) / rol;
-  const double cfl = sqrt((ctsl + sqrt(ctsl * ctsl - 4.0 * cssl * bnl * bnl / rol)) / 2.0);
+  const double irol = 1.0 / rol;
+  const double ctsl = cssl + (bnl * bnl + bt1l * bt1l + bt2l * bt2l) * irol;
+  const double cfl = sqrt((ctsl + sqrt(ctsl * ctsl - 4.0 * cssl * bnl * bnl * irol)) / 2.0);
   const double cssr = PR[6] * PR[6];
-  const double ctsr = cssr + (bnr * bnr + bt1r * bt1r + bt2r * bt2r) / ror;
-  const double cfr = sqrt((ctsr + sqrt(ctsr * ctsr - 4.0 * cssr * bnr * bnr / ror)) / 2.0);
+  const double iror = 1.0 / ror;
+  const double ctsr = cssr + (bnr * bnr + bt1r * bt1r + bt2r * bt2r) * iror;
+  const double cfr = sqrt((ctsr + sqrt(ctsr * ctsr - 4.0 * cssr * bnr * bnr * iror)) / 2.0);
 
   double n_dn, n_vn, n_vt1, n_vt2, n_et, n_bt1, n_bt2, n_sc;
   hlld_rot(rol, vxl, vyl, vzl, etotl, ptl, bt1l, bt2l, rol * PL[11],
@@ -436,26 +487,20 @@ DEVINL void face_flux(const double* __restrict__ svc,
 #define UC_Y 8
 #endif
 #ifndef UC_MINBLOCKS
-#define UC_MINBLOCKS 5
+#define UC_MINBLOCKS 3
 #endif
 #ifndef SV_X
 #define SV_X 32
-#endif
-#ifndef UC_Y
-#define UC_Y 8
-#endif
-#ifndef UC_MINBLOCKS
-#define UC_MINBLOCKS 4
 #endif
 #ifndef SV_X
 #define SV_X 32
 #endif
 #ifndef SV_Y
-#define SV_Y 16
+#define SV_Y 4
 #endif
 #ifndef SV_MINBLOCKS
-/* @ 4 launch-bounds caps sm_90 at 32 regs/thread and spills to local memory */
-#define SV_MINBLOCKS 2
+/* 512-thread blocks at @4 capped sm_90 at 32 regs and spilled; 128-thread blocks do not */
+#define SV_MINBLOCKS 4
 #endif
 #ifndef FACES_PER_THREAD
 #define FACES_PER_THREAD 1
@@ -603,7 +648,7 @@ __global__ void __launch_bounds__(UC_X * UC_Y, UC_MINBLOCKS) updateconsv_cuda_ke
     const double* __restrict__ grv1, const double* __restrict__ grv2,
     const double* __restrict__ grv3,
     const double* __restrict__ x1a, const double* __restrict__ x2a,
-    const double* __restrict__ x3a,
+    const double* __restrict__ x3a, const double* __restrict__ chg_,
     double dt, int in_, int jn_, int kn_,
     int i1, int i2, int j1, int j2, int k1, int k2) {
   // 3D grid: x = i (UC_X/block), y = j (UC_Y/block), z = k.
@@ -617,6 +662,10 @@ __global__ void __launch_bounds__(UC_X * UC_Y, UC_MINBLOCKS) updateconsv_cuda_ke
     const double invx = 1.0 / (x1a[i1 - 1 + i + 1] - x1a[i1 - 1 + i]);
     const double invy = 1.0 / (x2a[j1 - 1 + j + 1] - x2a[j1 - 1 + j]);
     const double invz = 1.0 / (x3a[k1 - 1 + k + 1] - x3a[k1 - 1 + k]);
+    // GLM damping of bp (the former DampPsi pass) rides on this store.
+    const double dhl = fmin(fmin(x1a[i1 - 1 + i + 1] - x1a[i1 - 1 + i], x2a[j1 - 1 + j + 1] - x2a[j1 - 1 + j]),
+                            x3a[k1 - 1 + k + 1] - x3a[k1 - 1 + k]);
+    const double damp = 1.0 - dt * (0.1 * (*chg_) / dhl);
 
     // Six 10-field windows: faces on both sides in each direction.
     // Staged one direction at a time to keep the register footprint at
@@ -625,6 +674,11 @@ __global__ void __launch_bounds__(UC_X * UC_Y, UC_MINBLOCKS) updateconsv_cuda_ke
     double acc[10];
     #pragma unroll
     for (int q = 0; q < 10; ++q) acc[q] = 0.0;
+#ifndef UC_NO_EARLY
+    const double u0 = d_[ci], u1 = mv1_[ci], u2 = mv2_[ci], u3 = mv3_[ci], u4 = et_[ci],
+                 u5 = b1_[ci], u6 = b2_[ci], u7 = b3_[ci], u8 = bp_[ci], u9 = dxcomp_[ci];
+    const double g1e = grv1[ci], g2e = grv2[ci], g3e = grv3[ci];
+#endif
     {
       const double2* wa = (const double2*)(nflux1 + ci * 10);
       const double2* wb = (const double2*)(nflux1 + (ci + 1) * 10);
@@ -662,6 +716,18 @@ __global__ void __launch_bounds__(UC_X * UC_Y, UC_MINBLOCKS) updateconsv_cuda_ke
       for (int q = 0; q < 10; ++q) acc[q] += (a[q] - b[q]) * invz;
     }
 
+#ifndef UC_NO_EARLY
+    d_[ci] = u0 + dt * acc[0];
+    mv1_[ci] = u1 + dt * (g1e + acc[1]);
+    mv2_[ci] = u2 + dt * (g2e + acc[2]);
+    mv3_[ci] = u3 + dt * (g3e + acc[3]);
+    et_[ci] = u4 + dt * acc[4];
+    b1_[ci] = u5 + dt * acc[5];
+    b2_[ci] = u6 + dt * acc[6];
+    b3_[ci] = u7 + dt * acc[7];
+    bp_[ci] = (u8 + dt * acc[8]) * damp;
+    dxcomp_[ci] = u9 + dt * acc[9];
+#else
     const double g1v = grv1[ci], g2v = grv2[ci], g3v = grv3[ci];
 
     // field 0: d
@@ -676,9 +742,10 @@ __global__ void __launch_bounds__(UC_X * UC_Y, UC_MINBLOCKS) updateconsv_cuda_ke
     b1_[ci] = b1_[ci] + dt * acc[5];
     b2_[ci] = b2_[ci] + dt * acc[6];
     b3_[ci] = b3_[ci] + dt * acc[7];
-    bp_[ci] = bp_[ci] + dt * acc[8];
+    bp_[ci] = (bp_[ci] + dt * acc[8]) * damp;
     // field 9: tracer (DXcomp, ncomp=1)
     dxcomp_[ci] = dxcomp_[ci] + dt * acc[9];
+#endif
   }
 }
 
@@ -686,7 +753,7 @@ extern "C" int updateconsv_cuda(const uintptr_t nflux1, const uintptr_t nflux2,
     const uintptr_t nflux3, uintptr_t d_, uintptr_t et_, uintptr_t mv1_, uintptr_t mv2_,
     uintptr_t mv3_, uintptr_t b1_, uintptr_t b2_, uintptr_t b3_, uintptr_t bp_, uintptr_t dxcomp_,
     const uintptr_t grv1, const uintptr_t grv2, const uintptr_t grv3,
-    const uintptr_t x1a, const uintptr_t x2a, const uintptr_t x3a,
+    const uintptr_t x1a, const uintptr_t x2a, const uintptr_t x3a, const uintptr_t chg,
     double dt, int in_, int jn_, int kn_,
     int i1, int i2, int j1, int j2, int k1, int k2, uintptr_t stream) {
   dim3 block(UC_X, UC_Y, 1);
@@ -698,7 +765,193 @@ extern "C" int updateconsv_cuda(const uintptr_t nflux1, const uintptr_t nflux2,
       (double*)b1_, (double*)b2_, (double*)b3_, (double*)bp_,
       (double*)dxcomp_,
       (const double*)grv1, (const double*)grv2, (const double*)grv3,
-      (const double*)x1a, (const double*)x2a, (const double*)x3a,
+      (const double*)x1a, (const double*)x2a, (const double*)x3a, (const double*)chg,
       dt, in_, jn_, kn_, i1, i2, j1, j2, k1, k2);
+  return (int)cudaGetLastError();
+}
+
+
+// ======================================================================
+// PrimVariable with the TimestepControl min reduction fused in. The dt
+// candidate uses the cs/v/b/d values this kernel just produced, so the
+// min over the interior equals the standalone reduction (min is exact).
+// ======================================================================
+__global__ void __launch_bounds__(32 * 8, 4) primvariable_cuda_kernel(
+    const double* __restrict__ d_, const double* __restrict__ mv1_,
+    const double* __restrict__ mv2_, const double* __restrict__ mv3_,
+    const double* __restrict__ et_, const double* __restrict__ b1_,
+    const double* __restrict__ b2_, const double* __restrict__ b3_,
+    double* __restrict__ dxc_, double* __restrict__ xc_,
+    double* __restrict__ v1_, double* __restrict__ v2_, double* __restrict__ v3_,
+    double* __restrict__ ei_, double* __restrict__ p_, double* __restrict__ cs_,
+    const double* __restrict__ x1a, const double* __restrict__ x2a,
+    const double* __restrict__ x3a, double gam,
+    int in_, int jn_, int is_, int ie_, int js_, int je_, int ks_, int ke_,
+    double* __restrict__ dtmin) {
+  const int i = is_ + blockIdx.x * 32 + threadIdx.x;
+  const int j = js_ + blockIdx.y * 8 + threadIdx.y;
+  const int k = ks_ + blockIdx.z;
+  double dtl = 1.0e90;
+  if (i <= ie_ && j <= je_) {
+    const long long ci = (long long)(i - 1) + (long long)in_ * (j - 1) +
+                         (long long)in_ * jn_ * (k - 1);
+    const double dv = d_[ci];
+    const double e0 = et_[ci];
+    const double b1v = b1_[ci], b2v = b2_[ci], b3v = b3_[ci];
+    const double m1 = mv1_[ci], m2 = mv2_[ci], m3 = mv3_[ci];
+    const double dx0 = dxc_[ci];
+    const double idv = __drcp_rn(dv);  // one reciprocal in place of five FP64 divides
+    const double v1v = m1 * idv, v2v = m2 * idv, v3v = m3 * idv;
+    const double eiv = e0 - 0.5 * dv * (v1v * v1v + v2v * v2v + v3v * v3v)
+                          - 0.5 * (b1v * b1v + b2v * b2v + b3v * b3v);
+    const double pv = eiv * (gam - 1.0);
+    const double csv = sqrt(gam * pv / dv);
+    const double dxm = fmax(0.0, dx0);
+    v1_[ci] = v1v; v2_[ci] = v2v; v3_[ci] = v3v;
+    ei_[ci] = eiv; p_[ci] = pv; cs_[ci] = csv;
+    dxc_[ci] = dxm;
+    xc_[ci] = dxm * idv;
+    const double ctot = sqrt(csv * csv + (b1v * b1v + b2v * b2v + b3v * b3v) * idv);
+    const double dl1 = (x1a[i] - x1a[i - 1]) * __drcp_rn(fabs(v1v) + ctot);
+    const double dl2 = (x2a[j] - x2a[j - 1]) * __drcp_rn(fabs(v2v) + ctot);
+    const double dl3 = (x3a[k] - x3a[k - 1]) * __drcp_rn(fabs(v3v) + ctot);
+    dtl = fmin(fmin(dl1, dl2), dl3);
+  }
+  __shared__ double wred[8];
+  const double w = warp_min(dtl);
+  if (threadIdx.x == 0) wred[threadIdx.y] = w;
+  __syncthreads();
+  if (threadIdx.x == 0 && threadIdx.y == 0) {
+    double m = wred[0];
+    for (int q = 1; q < 8; ++q) m = fmin(m, wred[q]);
+    atomic_min_pos(dtmin, m);
+  }
+}
+
+extern "C" int primvariable_cuda(const uintptr_t d_, const uintptr_t mv1_, const uintptr_t mv2_,
+    const uintptr_t mv3_, const uintptr_t et_, const uintptr_t b1_, const uintptr_t b2_,
+    const uintptr_t b3_, uintptr_t dxc_, uintptr_t xc_, uintptr_t v1_, uintptr_t v2_,
+    uintptr_t v3_, uintptr_t ei_, uintptr_t p_, uintptr_t cs_, const uintptr_t x1a,
+    const uintptr_t x2a, const uintptr_t x3a, double gam, int in_, int jn_,
+    int is_, int ie_, int js_, int je_, int ks_, int ke_, uintptr_t dtmin, uintptr_t stream) {
+  dim3 block(32, 8, 1);
+  dim3 grid((ie_ - is_ + 1 + 31) / 32, (je_ - js_ + 1 + 7) / 8, ke_ - ks_ + 1);
+  cudaStream_t s = (cudaStream_t)stream;
+  primvariable_cuda_kernel<<<grid, block, 0, s>>>(
+      (const double*)d_, (const double*)mv1_, (const double*)mv2_, (const double*)mv3_,
+      (const double*)et_, (const double*)b1_, (const double*)b2_, (const double*)b3_,
+      (double*)dxc_, (double*)xc_, (double*)v1_, (double*)v2_, (double*)v3_,
+      (double*)ei_, (double*)p_, (double*)cs_,
+      (const double*)x1a, (const double*)x2a, (const double*)x3a, gam,
+      in_, jn_, is_, ie_, js_, je_, ks_, ke_, (double*)dtmin);
+  return (int)cudaGetLastError();
+}
+
+// ======================================================================
+// GravForce: grvsrc1 from the gp potential, grvsrc2/3 zeroed, one pass over
+// the union of the three Fortran loop ranges.
+// ======================================================================
+__global__ void __launch_bounds__(256, 4) gravforce_cuda_kernel(
+    const double* __restrict__ gp, double* __restrict__ gp1a, const double* __restrict__ d,
+    const double* __restrict__ x1a, double* __restrict__ g1, double* __restrict__ g2,
+    double* __restrict__ g3, int in_, int jn_, int is_, int ie_, int js_, int je_, int ks_, int ke_) {
+  const int i = is_ + blockIdx.x * 32 + threadIdx.x;
+  const int j = js_ + blockIdx.y * 8 + threadIdx.y;
+  const int k = ks_ + blockIdx.z;
+  if (i > ie_ + 1 || j > je_ + 1 || k > ke_ + 1) return;
+  const long long ci = (long long)(i - 1) + (long long)in_ * (j - 1) +
+                       (long long)in_ * jn_ * (k - 1);
+  if (j <= je_ && k <= ke_) {
+    const double gm = gp[ci - 1], g0 = gp[ci], gpl = gp[ci + 1];
+    const double a = g0 - 0.5 * (g0 - gm);
+    const double b = g0 + 0.5 * (gpl - g0);
+    gp1a[ci] = a;
+    if (i == ie_ + 1) gp1a[ci + 1] = b;
+    g1[ci] = (b - a) / (x1a[i] - x1a[i - 1]) * d[ci];
+  }
+  if (i <= ie_) {
+    if (k <= ke_) g2[ci] = 0.0;
+    if (j <= je_) g3[ci] = 0.0;
+  }
+}
+
+extern "C" int gravforce_cuda(uintptr_t gp, uintptr_t gp1a, const uintptr_t d, const uintptr_t x1a,
+    uintptr_t g1, uintptr_t g2, uintptr_t g3, int in_, int jn_, int is_, int ie_, int js_,
+    int je_, int ks_, int ke_, uintptr_t stream) {
+  dim3 block(32, 8, 1);
+  dim3 grid((ie_ - is_ + 2 + 31) / 32, (je_ - js_ + 2 + 7) / 8, ke_ - ks_ + 2);
+  cudaStream_t s = (cudaStream_t)stream;
+  gravforce_cuda_kernel<<<grid, block, 0, s>>>((const double*)gp, (double*)gp1a, (const double*)d,
+      (const double*)x1a, (double*)g1, (double*)g2, (double*)g3, in_, jn_, is_, ie_, js_, je_,
+      ks_, ke_);
+  return (int)cudaGetLastError();
+}
+
+extern "C" int stream_sync_cuda(uintptr_t stream) {
+  return (int)cudaStreamSynchronize((cudaStream_t)stream);
+}
+
+// ======================================================================
+// BoundaryCondition for one rank: ghost layers filled straight from the interior.
+// Priority z > y > x matches the order of the staged unpack; corner cells are
+// never read by the stencils.
+// ======================================================================
+struct BcAxis { int ghost; int src; bool neg; };
+DEVINL BcAxis bc_axis(int idx, int is, int ie, int mgn, int bin, int bout, int kper, int kref) {
+  BcAxis r; r.ghost = 0; r.src = idx; r.neg = false;
+  if (idx < is) {
+    const int g = idx; r.ghost = 1;
+    if (bin == kper) r.src = ie - mgn + g;
+    else if (bin == kref) { r.src = is + mgn - g; r.neg = true; }
+    else r.src = is;
+  } else if (idx > ie) {
+    const int g = idx - ie; r.ghost = 1;
+    if (bout == kper) r.src = is + g - 1;
+    else if (bout == kref) { r.src = ie - g + 1; r.neg = true; }
+    else r.src = ie;
+  }
+  return r;
+}
+
+__global__ void __launch_bounds__(256, 4) boundary_cuda_kernel(
+    double* __restrict__ d, double* __restrict__ ei, double* __restrict__ v1,
+    double* __restrict__ v2, double* __restrict__ v3, double* __restrict__ b1,
+    double* __restrict__ b2, double* __restrict__ b3, double* __restrict__ bp,
+    double* __restrict__ xc, int in_, int jn_, int kn_, int is_, int ie_, int js_, int je_,
+    int ks_, int ke_, int mgn, int bxin, int bxout, int byin, int byout, int bzin, int bzout,
+    int kper, int kref) {
+  const int i = 1 + blockIdx.x * 32 + threadIdx.x;
+  const int j = 1 + blockIdx.y * 8 + threadIdx.y;
+  const int k = 1 + blockIdx.z;
+  if (i > in_ - 1 || j > jn_ - 1 || k > kn_ - 1) return;
+  const BcAxis ax = bc_axis(i, is_, ie_, mgn, bxin, bxout, kper, kref);
+  const BcAxis ay = bc_axis(j, js_, je_, mgn, byin, byout, kper, kref);
+  const BcAxis az = bc_axis(k, ks_, ke_, mgn, bzin, bzout, kper, kref);
+  if (!(ax.ghost | ay.ghost | az.ghost)) return;
+  int si = i, sj = j, sk = k;
+  bool n1 = false, n2 = false, n3 = false;
+  if (az.ghost) { sk = az.src; n3 = az.neg; }
+  else if (ay.ghost) { sj = ay.src; n2 = ay.neg; }
+  else { si = ax.src; n1 = ax.neg; }
+  const long long ci = (long long)(i - 1) + (long long)in_ * (j - 1) + (long long)in_ * jn_ * (k - 1);
+  const long long sc = (long long)(si - 1) + (long long)in_ * (sj - 1) + (long long)in_ * jn_ * (sk - 1);
+  const double a0 = d[sc], a1 = ei[sc], a2 = v1[sc], a3 = v2[sc], a4 = v3[sc];
+  const double a5 = b1[sc], a6 = b2[sc], a7 = b3[sc], a8 = bp[sc], a9 = xc[sc];
+  d[ci] = a0; ei[ci] = a1;
+  v1[ci] = n1 ? -a2 : a2; v2[ci] = n2 ? -a3 : a3; v3[ci] = n3 ? -a4 : a4;
+  b1[ci] = a5; b2[ci] = a6; b3[ci] = a7; bp[ci] = a8; xc[ci] = a9;
+}
+
+extern "C" int boundary_cuda(uintptr_t d, uintptr_t ei, uintptr_t v1, uintptr_t v2, uintptr_t v3,
+    uintptr_t b1, uintptr_t b2, uintptr_t b3, uintptr_t bp, uintptr_t xc, int in_, int jn_,
+    int kn_, int is_, int ie_, int js_, int je_, int ks_, int ke_, int mgn, int bxin, int bxout,
+    int byin, int byout, int bzin, int bzout, int kper, int kref, int kout, uintptr_t stream) {
+  (void)kout;
+  dim3 block(32, 8, 1);
+  dim3 grid((in_ - 1 + 31) / 32, (jn_ - 1 + 7) / 8, kn_ - 1);
+  cudaStream_t s = (cudaStream_t)stream;
+  boundary_cuda_kernel<<<grid, block, 0, s>>>((double*)d, (double*)ei, (double*)v1, (double*)v2,
+      (double*)v3, (double*)b1, (double*)b2, (double*)b3, (double*)bp, (double*)xc, in_, jn_, kn_,
+      is_, ie_, js_, je_, ks_, ke_, mgn, bxin, bxout, byin, byout, bzin, bzout, kper, kref);
   return (int)cudaGetLastError();
 }
