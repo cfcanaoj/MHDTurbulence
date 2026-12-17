@@ -37,7 +37,7 @@ FLUX_MINBLOCKS ?= 4
 FACES_PER_THREAD ?= 1
 UC_X ?= 32
 UC_Y ?= 8
-UC_MINBLOCKS ?= 4
+UC_MINBLOCKS ?= 3
 SV_X ?= 32
 SV_Y ?= 16
 # @ 4 launch-bounds caps sm_90 at 32 regs/thread and spills to local memory

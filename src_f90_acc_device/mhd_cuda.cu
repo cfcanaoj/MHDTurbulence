@@ -487,16 +487,10 @@ DEVINL void face_flux(const double* __restrict__ svc,
 #define UC_Y 8
 #endif
 #ifndef UC_MINBLOCKS
-#define UC_MINBLOCKS 5
+#define UC_MINBLOCKS 3
 #endif
 #ifndef SV_X
 #define SV_X 32
-#endif
-#ifndef UC_Y
-#define UC_Y 8
-#endif
-#ifndef UC_MINBLOCKS
-#define UC_MINBLOCKS 4
 #endif
 #ifndef SV_X
 #define SV_X 32
