@@ -648,7 +648,7 @@ __global__ void __launch_bounds__(UC_X * UC_Y, UC_MINBLOCKS) updateconsv_cuda_ke
     const double* __restrict__ grv1, const double* __restrict__ grv2,
     const double* __restrict__ grv3,
     const double* __restrict__ x1a, const double* __restrict__ x2a,
-    const double* __restrict__ x3a,
+    const double* __restrict__ x3a, const double* __restrict__ chg_,
     double dt, int in_, int jn_, int kn_,
     int i1, int i2, int j1, int j2, int k1, int k2) {
   // 3D grid: x = i (UC_X/block), y = j (UC_Y/block), z = k.
@@ -662,6 +662,10 @@ __global__ void __launch_bounds__(UC_X * UC_Y, UC_MINBLOCKS) updateconsv_cuda_ke
     const double invx = 1.0 / (x1a[i1 - 1 + i + 1] - x1a[i1 - 1 + i]);
     const double invy = 1.0 / (x2a[j1 - 1 + j + 1] - x2a[j1 - 1 + j]);
     const double invz = 1.0 / (x3a[k1 - 1 + k + 1] - x3a[k1 - 1 + k]);
+    // GLM damping of bp (the former DampPsi pass) rides on this store.
+    const double dhl = fmin(fmin(x1a[i1 - 1 + i + 1] - x1a[i1 - 1 + i], x2a[j1 - 1 + j + 1] - x2a[j1 - 1 + j]),
+                            x3a[k1 - 1 + k + 1] - x3a[k1 - 1 + k]);
+    const double damp = 1.0 - dt * (0.1 * (*chg_) / dhl);
 
     // Six 10-field windows: faces on both sides in each direction.
     // Staged one direction at a time to keep the register footprint at
@@ -721,7 +725,7 @@ __global__ void __launch_bounds__(UC_X * UC_Y, UC_MINBLOCKS) updateconsv_cuda_ke
     b1_[ci] = u5 + dt * acc[5];
     b2_[ci] = u6 + dt * acc[6];
     b3_[ci] = u7 + dt * acc[7];
-    bp_[ci] = u8 + dt * acc[8];
+    bp_[ci] = (u8 + dt * acc[8]) * damp;
     dxcomp_[ci] = u9 + dt * acc[9];
 #else
     const double g1v = grv1[ci], g2v = grv2[ci], g3v = grv3[ci];
@@ -738,7 +742,7 @@ __global__ void __launch_bounds__(UC_X * UC_Y, UC_MINBLOCKS) updateconsv_cuda_ke
     b1_[ci] = b1_[ci] + dt * acc[5];
     b2_[ci] = b2_[ci] + dt * acc[6];
     b3_[ci] = b3_[ci] + dt * acc[7];
-    bp_[ci] = bp_[ci] + dt * acc[8];
+    bp_[ci] = (bp_[ci] + dt * acc[8]) * damp;
     // field 9: tracer (DXcomp, ncomp=1)
     dxcomp_[ci] = dxcomp_[ci] + dt * acc[9];
 #endif
@@ -749,7 +753,7 @@ extern "C" int updateconsv_cuda(const uintptr_t nflux1, const uintptr_t nflux2,
     const uintptr_t nflux3, uintptr_t d_, uintptr_t et_, uintptr_t mv1_, uintptr_t mv2_,
     uintptr_t mv3_, uintptr_t b1_, uintptr_t b2_, uintptr_t b3_, uintptr_t bp_, uintptr_t dxcomp_,
     const uintptr_t grv1, const uintptr_t grv2, const uintptr_t grv3,
-    const uintptr_t x1a, const uintptr_t x2a, const uintptr_t x3a,
+    const uintptr_t x1a, const uintptr_t x2a, const uintptr_t x3a, const uintptr_t chg,
     double dt, int in_, int jn_, int kn_,
     int i1, int i2, int j1, int j2, int k1, int k2, uintptr_t stream) {
   dim3 block(UC_X, UC_Y, 1);
@@ -761,7 +765,7 @@ extern "C" int updateconsv_cuda(const uintptr_t nflux1, const uintptr_t nflux2,
       (double*)b1_, (double*)b2_, (double*)b3_, (double*)bp_,
       (double*)dxcomp_,
       (const double*)grv1, (const double*)grv2, (const double*)grv3,
-      (const double*)x1a, (const double*)x2a, (const double*)x3a,
+      (const double*)x1a, (const double*)x2a, (const double*)x3a, (const double*)chg,
       dt, in_, jn_, kn_, i1, i2, j1, j2, k1, k2);
   return (int)cudaGetLastError();
 }

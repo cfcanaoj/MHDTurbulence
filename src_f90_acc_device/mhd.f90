@@ -183,12 +183,12 @@ module basicmod
 
       function updateconsv_cuda(nf1_ad, nf2_ad, nf3_ad, d_ad, et_ad, mv1_ad &
            & , mv2_ad, mv3_ad, b1_ad, b2_ad, b3_ad, bp_ad, dxc_ad, g1_ad &
-           & , g2_ad, g3_ad, x1_ad, x2_ad, x3_ad, dtv, in_, jn_, kn_ &
+           & , g2_ad, g3_ad, x1_ad, x2_ad, x3_ad, chg_ad, dtv, in_, jn_, kn_ &
            & , i1, i2, j1, j2, k1, k2, stream_ad) bind(C) result(rc)
         implicit none
         integer(8), value :: nf1_ad, nf2_ad, nf3_ad, d_ad, et_ad, mv1_ad
         integer(8), value :: mv2_ad, mv3_ad, b1_ad, b2_ad, b3_ad, bp_ad
-        integer(8), value :: dxc_ad, g1_ad, g2_ad, g3_ad, x1_ad, x2_ad, x3_ad
+        integer(8), value :: dxc_ad, g1_ad, g2_ad, g3_ad, x1_ad, x2_ad, x3_ad, chg_ad
         integer(8), value :: stream_ad
         real(8), value :: dtv
         integer(4), value :: in_, jn_, kn_, i1, i2, j1, j2, k1, k2
@@ -399,6 +399,7 @@ module basicmod
            , adr(acc_deviceptr(grvsrc1)), adr(acc_deviceptr(grvsrc2)) &
            , adr(acc_deviceptr(grvsrc3)) &
            , adr(acc_deviceptr(x1a)), adr(acc_deviceptr(x2a)), adr(acc_deviceptr(x3a)) &
+           , adr(acc_deviceptr(chg)) &
            , dt &
            , in, jn, kn &
            , is, ie &
@@ -1922,6 +1923,10 @@ end subroutine  EvaulateCh
       real(8):: dhl,dh1l,dh2l,dh3l
       real(8),parameter:: huge=1.0d90 
 
+#ifdef USE_CUDA_UC
+! UpdateConsv's CUDA kernel already applied the damping to bp.
+      return
+#endif
 !$acc kernels async(1)
       dh1l=huge
       dh2l=huge
