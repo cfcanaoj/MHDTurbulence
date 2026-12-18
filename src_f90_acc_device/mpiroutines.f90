@@ -1,6 +1,9 @@
 module mpimod
   use config, only: ntiles, periodic
   use mpi
+#ifdef USE_NCCL_REDUCTIONS
+  use mht_nccl, only: mht_nccl_start, mht_nccl_finish, mht_nccl_reduce
+#endif
   implicit none
   integer, parameter :: mreq  = 300
   integer :: stat(MPI_STATUS_SIZE,mreq)                     
@@ -82,11 +85,17 @@ subroutine InitializeMPI
      call acc_set_device_num(gpuid, acc_device_nvidia)
   end if
 !$acc update device (myid_w)
+#ifdef USE_NCCL_REDUCTIONS
+  if (nprocs > 1) call mht_nccl_start(comm3d, nprocs, myid)
+#endif
   return
 end subroutine InitializeMPI
 
 subroutine FinalizeMPI
   implicit none
+#ifdef USE_NCCL_REDUCTIONS
+  if (nprocs > 1) call mht_nccl_finish(comm3d)
+#endif
   call MPI_FINALIZE(ierr)
 end subroutine FinalizeMPI
 
@@ -94,30 +103,54 @@ subroutine MPIminfind
   implicit none
   integer :: err_len
   character(len=MPI_MAX_ERROR_STRING) :: err_string
-!$acc host_data use_device(bufinpmin,bufoutmin)
-       call MPI_ALLREDUCE( bufinpmin(1), bufoutmin(1), 1 &
-     &                   , MPI_2DOUBLE_PRECISION   &
-     &                   , MPI_MINLOC, comm3d, ierr)      
-!$acc end host_data
-       if (ierr /= MPI_SUCCESS) then
-          call MPI_Error_string(ierr, err_string, err_len, ierr)
-          print *,"error in MPIminfind", trim(err_string)
-       endif
+!$acc wait(1)
+  if (nprocs == 1) then
+!$acc serial
+     bufoutmin = bufinpmin
+!$acc end serial
+  else
+#ifdef USE_NCCL_REDUCTIONS
+     call mht_nccl_reduce(bufinpmin, bufoutmin, .true., comm3d)
+#else
+     ! Host staging gives the scalar pair the host MPI reduction path.
+!$acc update self(bufinpmin)
+     call MPI_ALLREDUCE(bufinpmin(1), bufoutmin(1), 1, &
+          MPI_2DOUBLE_PRECISION, MPI_MINLOC, comm3d, ierr)
+     if (ierr /= MPI_SUCCESS) then
+        call MPI_Error_string(ierr, err_string, err_len, ierr)
+        print *, "error in MPIminfind", trim(err_string)
+        call MPI_ABORT(comm3d, 1, ierr)
+     endif
+!$acc update device(bufoutmin)
+#endif
+  endif
 end subroutine MPIminfind
 
 subroutine MPImaxfind
   implicit none
   integer :: err_len
   character(len=MPI_MAX_ERROR_STRING) :: err_string
-!$acc host_data use_device(bufinpmax,bufoutmax)
-       call MPI_ALLREDUCE( bufinpmax(1), bufoutmax(1), 1 &
-     &                   , MPI_2DOUBLE_PRECISION   &
-     &                   , MPI_MAXLOC, comm3d, ierr)
-!$acc end host_data
-       if (ierr /= MPI_SUCCESS) then
-          call MPI_Error_string(ierr, err_string, err_len, ierr)
-          print *,"error in MPIminfind", trim(err_string)
-       endif
+!$acc wait(1)
+  if (nprocs == 1) then
+!$acc serial
+     bufoutmax = bufinpmax
+!$acc end serial
+  else
+#ifdef USE_NCCL_REDUCTIONS
+     call mht_nccl_reduce(bufinpmax, bufoutmax, .false., comm3d)
+#else
+     ! Host staging gives the scalar pair the host MPI reduction path.
+!$acc update self(bufinpmax)
+     call MPI_ALLREDUCE(bufinpmax(1), bufoutmax(1), 1, &
+          MPI_2DOUBLE_PRECISION, MPI_MAXLOC, comm3d, ierr)
+     if (ierr /= MPI_SUCCESS) then
+        call MPI_Error_string(ierr, err_string, err_len, ierr)
+        print *, "error in MPImaxfind", trim(err_string)
+        call MPI_ABORT(comm3d, 1, ierr)
+     endif
+!$acc update device(bufoutmax)
+#endif
+  endif
 end subroutine MPImaxfind
 
 subroutine GetMPIsum(n,bufl,bufg)
@@ -126,6 +159,7 @@ subroutine GetMPIsum(n,bufl,bufg)
   real(8),intent(in) :: bufl(n)
   real(8),intent(out):: bufg(n)
   if(ntiles(1)*ntiles(2)*ntiles(3) /= 1)then 
+!$acc wait(1)
 !$acc host_data use_device(bufl,bufg)
        call MPI_ALLREDUCE( bufl, bufg, n &
      &                   , MPI_DOUBLE_PRECISION   &
